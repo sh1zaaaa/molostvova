@@ -1,6 +1,11 @@
 {
   "name": "cinevibe",
   "version": "1.0.0",
+  "type": "commonjs",
+  "allowScripts": {
+  "better-sqlite3": true,
+  "sqlite3": true
+},
   "description": "CINEVIBE — отзывы на фильмы и сериалы",
   "main": "server.js",
   "scripts": {
