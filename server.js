@@ -22,12 +22,17 @@ const normalizeImage = value => {
 };
 const app = express();
 const PORT = process.env.PORT || 3000;
-const DATA = path.join(__dirname, 'data');
-const UPLOADS = path.join(__dirname, 'uploads');
+const onVercel = process.env.VERCEL === '1';
+const rootDir = onVercel ? path.join(require('os').tmpdir(), 'cinevibe') : __dirname;
+const DATA = path.join(rootDir, 'data');
+const UPLOADS = path.join(rootDir, 'uploads');
+if (onVercel) app.set('trust proxy', 1);
 fs.mkdirSync(DATA, { recursive: true });
 fs.mkdirSync(UPLOADS, { recursive: true });
 
-const db = new Database(path.join(DATA, 'cinevibe.sqlite'));
+const dbPath = path.join(DATA, 'cinevibe.sqlite');
+const isNewDatabase = !fs.existsSync(dbPath);
+const db = new Database(dbPath);
 db.pragma('foreign_keys = ON');
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -98,6 +103,12 @@ if (!userColumns.includes('role')) {
 
 db.exec('CREATE INDEX IF NOT EXISTS reviews_by_title_approved ON reviews(title_id, approved)');
 
+if (isNewDatabase) {
+ const seed = require('./catalog-seed.json');
+ const insert = db.prepare('INSERT OR IGNORE INTO titles (id,type,name,year,genres,actors,directors,description,image,duration,age_rating,season_count,episode_count,country,publisher,created_at) VALUES (@id,@type,@name,@year,@genres,@actors,@directors,@description,@image,@duration,@age_rating,@season_count,@episode_count,@country,@publisher,@created_at)');
+ db.transaction(rows => rows.forEach(row => insert.run(row)))(seed);
+}
+
 const adminEmail = clean(process.env.ADMIN_EMAIL).toLowerCase();
 const adminPassword = String(process.env.ADMIN_PASSWORD || '');
 if (adminEmail && adminPassword.length >= 12 && !db.prepare('SELECT id FROM users WHERE email=?').get(adminEmail)) {
@@ -123,7 +134,11 @@ app.use((req, res, next) => {
 });
 app.get('/pages/catalog.html', (_, res) => res.redirect('/'));
 app.use('/img', express.static(path.join(__dirname, 'public', 'img'), { maxAge: '1d' }));
-app.use('/uploads', express.static(UPLOADS));
+app.get('/uploads/:file', (req, res) => {
+ const file = req.params.file;
+ if (!/^[a-zA-Z0-9._-]+$/.test(file) || file.startsWith('.')) return res.sendStatus(404);
+ res.sendFile(file, { root: UPLOADS, dotfiles: 'deny' }, err => { if (err && !res.headersSent) res.sendStatus(404); });
+});
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
@@ -381,4 +396,5 @@ if (process.argv[2] === '--revoke-admin') {
  console.log('Admin role revoked from:', email);
  process.exit(0);
 }
-app.listen(PORT,()=>console.log(`CINEVIBE запущен: http://localhost:${PORT}`));
+if (!onVercel) app.listen(PORT,()=>console.log(`CINEVIBE запущен: http://localhost:${PORT}`));
+module.exports = app;
