@@ -1,8 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const session = require('express-session');
-const SQLiteStore = require('connect-sqlite3')(session);
-const Database = require('better-sqlite3');
+const { DatabaseSync } = require('node:sqlite');
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const path = require('path');
@@ -22,7 +21,7 @@ const normalizeImage = value => {
 };
 const app = express();
 const PORT = process.env.PORT || 3000;
-const onVercel = process.env.VERCEL === '1';
+const onVercel = process.env.VERCEL === '1' || __dirname.startsWith('/var/task');
 const rootDir = onVercel ? path.join(require('os').tmpdir(), 'cinevibe') : __dirname;
 const DATA = path.join(rootDir, 'data');
 const UPLOADS = path.join(rootDir, 'uploads');
@@ -32,8 +31,8 @@ fs.mkdirSync(UPLOADS, { recursive: true });
 
 const dbPath = path.join(DATA, 'cinevibe.sqlite');
 const isNewDatabase = !fs.existsSync(dbPath);
-const db = new Database(dbPath);
-db.pragma('foreign_keys = ON');
+const db = new DatabaseSync(dbPath);
+db.exec('PRAGMA foreign_keys = ON');
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,7 +105,9 @@ db.exec('CREATE INDEX IF NOT EXISTS reviews_by_title_approved ON reviews(title_i
 if (isNewDatabase) {
  const seed = require('./catalog-seed.json');
  const insert = db.prepare('INSERT OR IGNORE INTO titles (id,type,name,year,genres,actors,directors,description,image,duration,age_rating,season_count,episode_count,country,publisher,created_at) VALUES (@id,@type,@name,@year,@genres,@actors,@directors,@description,@image,@duration,@age_rating,@season_count,@episode_count,@country,@publisher,@created_at)');
- db.transaction(rows => rows.forEach(row => insert.run(row)))(seed);
+ db.exec('BEGIN');
+ try { for (const row of seed) insert.run(row); db.exec('COMMIT'); }
+ catch (err) { db.exec('ROLLBACK'); throw err; }
 }
 
 const adminEmail = clean(process.env.ADMIN_EMAIL).toLowerCase();
@@ -142,10 +143,38 @@ app.get('/uploads/:file', (req, res) => {
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
+// Session data uses the same temporary SQLite directory, without native npm modules.
+class SQLiteSessionStore extends session.Store {
+ constructor() {
+  super();
+  this.db = new DatabaseSync(path.join(DATA, 'sessions.sqlite'));
+  this.db.exec('CREATE TABLE IF NOT EXISTS demo_sessions (sid TEXT PRIMARY KEY, payload TEXT NOT NULL, expires INTEGER NOT NULL)');
+ }
+ get(sid, cb) {
+  try {
+   const row = this.db.prepare('SELECT payload FROM demo_sessions WHERE sid=? AND expires>?').get(sid, Date.now());
+   cb(null, row ? JSON.parse(row.payload) : null);
+  } catch (err) { cb(err); }
+ }
+ set(sid, value, cb = () => {}) {
+  try {
+   const expires = value.cookie?.expires ? new Date(value.cookie.expires).getTime() : Date.now() + 86400000;
+   this.db.prepare('INSERT INTO demo_sessions(sid,payload,expires) VALUES(?,?,?) ON CONFLICT(sid) DO UPDATE SET payload=excluded.payload,expires=excluded.expires').run(sid, JSON.stringify(value), expires);
+   this.db.prepare('DELETE FROM demo_sessions WHERE expires<=?').run(Date.now());
+  } catch (err) { return cb(err); }
+  cb(null);
+ }
+ destroy(sid, cb = () => {}) {
+  try { this.db.prepare('DELETE FROM demo_sessions WHERE sid=?').run(sid); }
+  catch (err) { return cb(err); }
+  cb(null);
+ }
+ touch(sid, value, cb) { this.set(sid, value, cb); }
+}
 app.use(session({
  secret: sessionSecret || crypto.randomBytes(48).toString('hex'),
  resave: false, saveUninitialized: false,
- store: new SQLiteStore({ db: 'sessions.sqlite', dir: DATA }),
+ store: new SQLiteSessionStore(),
  name: 'cinevibe.sid',
  cookie: { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', maxAge: 24*60*60*1000 }
 }));
