@@ -178,6 +178,45 @@ app.use(session({
  name: 'cinevibe.sid',
  cookie: { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', maxAge: 24*60*60*1000 }
 }));
+// Configured administrator: authenticated across independent Vercel instances.
+const adminCookie = 'cinevibe.admin';
+const adminCookieOptions = { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', path: '/' };
+const adminSigningKey = sessionSecret && adminEmail && adminPassword.length >= 12
+ ? crypto.createHmac('sha256', sessionSecret).update('cinevibe-admin-v1:' + adminEmail + ':' + adminPassword).digest()
+ : null;
+const signAdmin = payload => crypto.createHmac('sha256', adminSigningKey).update(payload).digest('base64url');
+function issueAdminCookie(res, user) {
+ if (!onVercel || !adminSigningKey || user.email !== adminEmail || user.role !== 'admin') return;
+ const payload = Buffer.from(JSON.stringify({ email: user.email, exp: Date.now() + 3600000 })).toString('base64url');
+ res.cookie(adminCookie, payload + '.' + signAdmin(payload), { ...adminCookieOptions, maxAge: 3600000 });
+}
+function readAdmin(req) {
+ if (!onVercel || !adminSigningKey) return null;
+ const raw = String(req.headers.cookie || '').split(';').map(v => v.trim()).find(v => v.startsWith(adminCookie + '='));
+ if (!raw) return null;
+ try {
+  const [payload, signature, extra] = raw.slice(adminCookie.length + 1).split('.');
+  if (extra || !payload || !signature) return null;
+  const expected = Buffer.from(signAdmin(payload));
+  const received = Buffer.from(signature);
+  if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received)) return null;
+  const data = JSON.parse(Buffer.from(payload, 'base64url').toString());
+  if (data.email !== adminEmail || !Number.isFinite(data.exp) || data.exp <= Date.now()) return null;
+  const user = db.prepare("SELECT id,name,email,avatar,role FROM users WHERE email=? AND role='admin'").get(adminEmail);
+  return user || null;
+ } catch { return null; }
+}
+app.use('/api', (req, res, next) => {
+ res.setHeader('Cache-Control', 'no-store');
+ const user = readAdmin(req);
+ if (user) req.session.user = user;
+ else if (req.session.user) {
+  const fresh = db.prepare('SELECT id,name,email,avatar,role FROM users WHERE id=? AND email=?').get(req.session.user.id, req.session.user.email);
+  if (fresh) req.session.user = fresh;
+  else delete req.session.user;
+ }
+ next();
+});
 const attempts = new Map();
 const rateLimitAuth = (req, res, next) => {
  const key = req.ip + ':' + req.path, now = Date.now();
@@ -237,6 +276,7 @@ app.post('/api/register', rateLimitAuth, (req,res) => {
   const info=db.prepare('INSERT INTO users(name,email,password_hash) VALUES(?,?,?)').run(name,email,bcrypt.hashSync(password,12));
   req.session.regenerate(err => {
    if (err) return res.status(500).json({error:'Не удалось создать сессию'});
+   res.clearCookie(adminCookie, adminCookieOptions);
    req.session.user={id:info.lastInsertRowid,name,email,avatar:null,role:'user'};
    req.session.save(saveErr => saveErr ? res.status(500).json({error:'Не удалось сохранить сессию'}) : res.json(req.session.user));
   });
@@ -248,11 +288,13 @@ app.post('/api/login', rateLimitAuth, (req,res) => {
  if (!user || !bcrypt.compareSync(password,user.password_hash)) return res.status(401).json({error:'Неверная почта или пароль'});
  req.session.regenerate(err => {
   if (err) return res.status(500).json({error:'Не удалось создать сессию'});
+  res.clearCookie(adminCookie, adminCookieOptions);
   req.session.user={id:user.id,name:user.name,email:user.email,avatar:user.avatar,role:user.role || (user.is_admin ? 'admin' : 'user')};
+  issueAdminCookie(res, req.session.user);
   req.session.save(saveErr => saveErr ? res.status(500).json({error:'Не удалось сохранить сессию'}) : res.json(req.session.user));
  });
 });
-app.post('/api/logout',(req,res)=>req.session.destroy(()=>{res.clearCookie('cinevibe.sid');res.json({ok:true});}));
+app.post('/api/logout',(req,res)=>req.session.destroy(()=>{res.clearCookie('cinevibe.sid');res.clearCookie(adminCookie, adminCookieOptions);res.json({ok:true});}));
 
 app.get('/api/titles',(req,res)=>{
  const q=clean(req.query.q), type=clean(req.query.type), genre=clean(req.query.genre), country=clean(req.query.country), publisher=clean(req.query.publisher), sort=clean(req.query.sort), age=clean(req.query.age), minDuration=Number(req.query.minDuration||0), maxDuration=Number(req.query.maxDuration||0), minYear=Number(req.query.minYear||0), maxYear=Number(req.query.maxYear||0), minRating=Number(req.query.minRating||0);
@@ -396,7 +438,7 @@ app.delete('/api/account',auth,(req,res)=>{
  const user=db.prepare('SELECT avatar FROM users WHERE id=?').get(id);
  db.prepare('DELETE FROM users WHERE id=?').run(id);
  if(user?.avatar?.startsWith('/uploads/'))fs.rm(path.join(UPLOADS,path.basename(user.avatar)),()=>{});
- req.session.destroy(()=>res.json({ok:true}));
+ req.session.destroy(()=>{res.clearCookie(adminCookie, adminCookieOptions);res.clearCookie('cinevibe.sid');res.json({ok:true});});
 });
 app.get('/api/admin/reviews',admin,(req,res)=>res.json(db.prepare(`SELECT r.*,u.name user_name,t.name title_name
  FROM reviews r JOIN users u ON u.id=r.user_id JOIN titles t ON t.id=r.title_id
